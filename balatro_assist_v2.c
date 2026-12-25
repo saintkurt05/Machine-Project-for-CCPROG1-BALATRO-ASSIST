@@ -13,6 +13,7 @@
                       https://balatrowiki.org/ | Joker effects and money rules
                       interface.c by Thomas Tiam-Lee (DLSU) | colors and cursor
                           control, used unmodified
+                      ui.c | colors, panels and cards drawn on every screen
 */
 
 /* Needed on Linux/macOS for termios and select() when compiling with -std=c99 */
@@ -36,6 +37,7 @@
 #endif
 
 #include "interface.c"
+#include "ui.c"
 
 /* ------------------------------------------------------------------ */
 /*                         CONSTANTS AND TYPES                        */
@@ -45,7 +47,6 @@
 #define MAX_PLAY    5
 #define MAX_JOKERS  5
 #define MAX_STEPS   64
-#define SCREEN_W    78
 #define MAX_MONEY   999999
 #define MAX_TOTAL   2000000000
 
@@ -97,7 +98,8 @@ enum {
 
 /* Special keys returned by readKey(). Letters come back as UPPERCASE chars. */
 enum { KB_NONE = 0, KB_UP = 1001, KB_DOWN, KB_LEFT, KB_RIGHT, KB_ENTER,
-       KB_ESC, KB_BACKSPACE, KB_TAB };
+       KB_ESC, KB_BACKSPACE, KB_TAB,
+       KB_RESIZE /* not a key: the window changed size, so draw again */ };
 
 /* Actions the hand screen can ask for. */
 enum { ACT_PLAY = 1, ACT_DISCARD, ACT_MENU, ACT_DRAW };
@@ -787,15 +789,101 @@ static int deckLeft(const Session *s)
 }
 
 /* ------------------------------------------------------------------ */
-/*                    TERMINAL, KEYBOARD AND DRAWING                  */
+/*                            BEST PLAY                               */
+/*   Tries every selection with the scoring engine above. It reads the */
+/*   session but never changes it, and has no input or output.        */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int found;                  /* 0 if the hand is empty */
+    int picks[HAND_SIZE];       /* 1 for each hand position to select */
+    Card cards[MAX_PLAY];
+    int n;
+    ScoreResult res;
+    Trace trace;
+    int nextHand[2];            /* the best other poker hands, or 0 */
+    int nextScore[2];
+} BestPlay;
+
+/*
+    This function finds the selection of 1 to 5 cards that scores the most right
+    now. When two selections tie, the one that uses fewer cards wins. Cards are
+    scored in hand order, exactly as they would be played.
+    @param (const Session *) s: the session
+    @param (int) scoreAll: the scoring rule, as in calculateScore()
+    @param (BestPlay *) best: where the result is stored
+*/
+static void findBestPlay(const Session *s, int scoreAll, BestPlay *best)
+{
+    Card cards[MAX_PLAY];
+    ScoreResult res;
+    int byHand[10] = {0};
+    int mask, bestMask, i, k, n;
+
+    memset(best, 0, sizeof(*best));
+    bestMask = 0;
+
+    for (mask = 1; mask < (1 << s->handCount); mask++)
+    {
+        n = 0;
+        for (i = 0; i < s->handCount; i++)
+            if (mask & (1 << i))
+            {
+                if (n < MAX_PLAY)
+                    cards[n] = s->hand[i];
+                n++;
+            }
+
+        if (n <= MAX_PLAY)
+        {
+            calculateScore(cards, n, s->jokers, s->numJokers, scoreAll, &res, NULL);
+            if (res.score > byHand[res.info.hand])
+                byHand[res.info.hand] = res.score;
+            if (bestMask == 0 || res.score > best->res.score ||
+                (res.score == best->res.score && n < best->n))
+            {
+                bestMask = mask;
+                best->n = n;
+                best->res = res;
+            }
+        }
+    }
+
+    if (bestMask != 0)
+    {
+        best->found = 1;
+        n = 0;
+        for (i = 0; i < s->handCount; i++)
+            if (bestMask & (1 << i))
+            {
+                best->picks[i] = 1;
+                best->cards[n++] = s->hand[i];
+            }
+        calculateScore(best->cards, best->n, s->jokers, s->numJokers, scoreAll,
+                       &best->res, &best->trace);
+
+        byHand[best->res.info.hand] = 0;
+        for (k = 0; k < 2; k++)
+        {
+            for (i = STRAIGHT_FLUSH; i <= HIGH_CARD; i++)
+                if (byHand[i] > best->nextScore[k])
+                {
+                    best->nextScore[k] = byHand[i];
+                    best->nextHand[k] = i;
+                }
+            byHand[best->nextHand[k]] = 0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*                       TERMINAL AND KEYBOARD                        */
 /* ------------------------------------------------------------------ */
 
 #ifndef _WIN32
 static struct termios gSavedTerm;
 static int gRawOn = 0;
 #endif
-
-static int gRow = 0;    /* the row the next screen line is drawn on */
 
 /*
     This function puts the terminal back the way it was: normal key handling,
@@ -811,6 +899,7 @@ static void restoreTerminal(void)
         gRawOn = 0;
     }
 #endif
+    uiShutdown();
     iSetColor(I_COLOR_WHITE);
     iShowCursor();
     fflush(stdout);
@@ -828,13 +917,13 @@ static void onInterrupt(int sig)
     restoreTerminal();
     exit(130);
 #else
-    static const char reset[] = "\033[0m\033[?25h\n";
+    const char *reset = uiResetSequence();
     ssize_t ignored;
 
     (void)sig;
     if (gRawOn)
         tcsetattr(STDIN_FILENO, TCSANOW, &gSavedTerm);
-    ignored = write(STDOUT_FILENO, reset, sizeof(reset) - 1);
+    ignored = write(STDOUT_FILENO, reset, strlen(reset));
     (void)ignored;
     _exit(130);
 #endif
@@ -846,9 +935,7 @@ static void onInterrupt(int sig)
 */
 static void initTerminal(void)
 {
-#ifdef _WIN32
-    SetConsoleOutputCP(65001);      /* UTF-8, so the suit symbols display */
-#else
+#ifndef _WIN32
     struct termios raw;
 
     if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &gSavedTerm) == 0)
@@ -861,6 +948,7 @@ static void initTerminal(void)
         gRawOn = 1;
     }
 #endif
+    uiInit();
     atexit(restoreTerminal);
     signal(SIGINT, onInterrupt);
     signal(SIGTERM, onInterrupt);
@@ -930,7 +1018,7 @@ static int keyWaiting(void)
     This function waits for one key press and translates it. Arrow keys become
     KB_UP, KB_DOWN, KB_LEFT and KB_RIGHT; letters come back in UPPERCASE. If the
     input ends (for example, piped input runs out), the program ends cleanly.
-    @return (int) the key.
+    @return (int) the key, or KB_RESIZE if the window changed size meanwhile.
 */
 static int readKey(void)
 {
@@ -957,14 +1045,16 @@ static int readKey(void)
     else if (c >= 32 && c < 127) key = c;
     (void)c3;
 #else
-    c = readByte(-1);
-    while (c == -1)
-        c = readByte(-1);
+    c = readByte(200);
+    while (c == -1 && !uiResized())
+        c = readByte(200);
 
     if (c == -2)
         exit(0);
 
-    if (c == 27)
+    if (c == -1)
+        key = KB_RESIZE;
+    else if (c == 27)
     {
         c2 = readByte(40);
         if (c2 == '[' || c2 == 'O')
@@ -1037,117 +1127,20 @@ static int waitOrSkip(int ms)
     return skipped;
 }
 
-/*
-    This function clears the whole screen.
-*/
-static void clearScreen(void)
-{
-#ifdef _WIN32
-    system("cls");
-#else
-    printf("\033[2J\033[H");
-#endif
-    fflush(stdout);
-}
+/* ------------------------------------------------------------------ */
+/*                     SHARED PIECES OF THE SCREENS                   */
+/*   Built on ui.c. The left column shows the run and the calculator, */
+/*   the right column the cards, and the bottom rows the controls.    */
+/* ------------------------------------------------------------------ */
 
-/* ---- Screen lines. Every screen is drawn row by row from the top, so it can
-        be redrawn in place after each key press without flicker. ---- */
+#define SIDE_X   1      /* left column */
+#define SIDE_W   22
+#define MAIN_X   24     /* right column */
+#define MAIN_W   55
+#define KEYS_Y   28     /* controls */
+#define GRID_X   10     /* the 52-card grid */
 
-/*
-    This function starts a new frame: draw from the top and hide the cursor.
-*/
-static void frameBegin(void)
-{
-    gRow = 0;
-    iHideCursor();
-}
-
-/*
-    This function ends a frame and makes sure it is shown.
-*/
-static void frameEnd(void)
-{
-    iSetColor(I_COLOR_WHITE);
-    iMoveCursor(0, gRow);
-    fflush(stdout);
-}
-
-/*
-    This function clears the current row and puts the cursor at its start.
-*/
-static void rowBegin(void)
-{
-    iClear(0, gRow, SCREEN_W, 1);
-    iSetColor(I_COLOR_WHITE);
-}
-
-/*
-    This function finishes the current row.
-*/
-static void rowEnd(void)
-{
-    iSetColor(I_COLOR_WHITE);
-    gRow++;
-}
-
-/*
-    This function draws an empty row.
-*/
-static void rowBlank(void)
-{
-    rowBegin();
-    rowEnd();
-}
-
-/*
-    This function draws a row of text in one color.
-    @param (int) color: an I_COLOR_ value
-    @param (const char *) text: the text to show
-*/
-static void rowPrint(int color, const char *text)
-{
-    rowBegin();
-    iSetColor(color);
-    printf("%s", text);
-    rowEnd();
-}
-
-/*
-    This function draws a thick horizontal line.
-*/
-static void rowBorder(void)
-{
-    rowPrint(I_COLOR_PURPLE,
-        "==============================================================================");
-}
-
-/*
-    This function draws a thin horizontal line.
-*/
-static void rowDivider(void)
-{
-    rowPrint(I_COLOR_BLUE,
-        "------------------------------------------------------------------------------");
-}
-
-/*
-    This function draws a screen title between two thick lines.
-    @param (const char *) title: the title, shown centered
-*/
-static void rowTitle(const char *title)
-{
-    rowBorder();
-    rowBegin();
-    iSetColor(I_COLOR_YELLOW);
-    printf("%*s%s", (SCREEN_W - (int)strlen(title)) / 2, "", title);
-    rowEnd();
-    rowBorder();
-}
-
-/* ---- Cards on screen ---- */
-
-enum { CELL_NORMAL = 0, CELL_CURSOR, CELL_SELECTED, CELL_BOTH, CELL_DIM,
-       CELL_BLOCKED, CELL_ACTIVE };
+static Settings gSettings;
 
 /*
     This function returns the text for a rank.
@@ -1178,16 +1171,6 @@ static const char *suitText(int suit, int unicode)
 }
 
 /*
-    This function returns the color a suit is drawn in.
-    @param (int) suit: SPADES to CLUBS
-    @return (int) red for Hearts and Diamonds, white otherwise.
-*/
-static int suitColor(int suit)
-{
-    return (suit == HEARTS || suit == DIAMONDS) ? I_COLOR_RED : I_COLOR_WHITE;
-}
-
-/*
     This function writes a card such as "K" + suit as text, for messages.
     @param (char *) buf: where the text is stored
     @param (size_t) size: size of buf
@@ -1200,49 +1183,6 @@ static void cardToText(char *buf, size_t size, Card c, int unicode)
 }
 
 /*
-    This function draws one card as a 5-column cell, for example "[A#] ".
-    The brackets and color show its state.
-    @param (Card) c: the card
-    @param (int) style: a CELL_ value
-    @param (int) unicode: 1 for symbols, 0 for letters
-*/
-static void printCardCell(Card c, int style, int unicode)
-{
-    const char *left;
-    const char *right;
-    int decorColor, bodyColor, width;
-
-    left = " ";
-    right = " ";
-    decorColor = I_COLOR_WHITE;
-    bodyColor = suitColor(c.suit);
-
-    if (style == CELL_CURSOR)        { left = ">"; right = "<"; decorColor = I_COLOR_YELLOW; }
-    else if (style == CELL_SELECTED) { left = "["; right = "]"; decorColor = I_COLOR_GREEN; }
-    else if (style == CELL_BOTH)     { left = "{"; right = "}"; decorColor = I_COLOR_YELLOW; }
-    else if (style == CELL_ACTIVE)   { left = ">"; right = "<"; decorColor = I_COLOR_GREEN; }
-    else if (style == CELL_DIM || style == CELL_BLOCKED)
-        bodyColor = I_COLOR_BLUE;
-
-    iSetColor(decorColor);
-    printf("%s", left);
-
-    iSetColor(bodyColor);
-    if (style == CELL_BLOCKED)
-        printf("-- ");
-    else
-    {
-        printf("%s%s", rankText(c.rank), suitText(c.suit, unicode));
-        width = (int)strlen(rankText(c.rank)) + 1;
-        printf("%*s", 3 - width, "");
-    }
-
-    iSetColor(decorColor);
-    printf("%s", right);
-    iSetColor(I_COLOR_WHITE);
-}
-
-/*
     This function gives the name of a Joker, or "(empty)".
     @param (int) id: a JK_ value
     @return (const char *) the name.
@@ -1250,6 +1190,222 @@ static void printCardCell(Card c, int style, int unicode)
 static const char *jokerName(int id)
 {
     return JOKER_TABLE[id].name;
+}
+
+/*
+    This function draws the keycap hints at the bottom of the screen.
+    @param (const char *) first: the upper row, in the format of uiKeys()
+    @param (const char *) second: the lower row ("" for none)
+*/
+static void drawControls(const char *first, const char *second)
+{
+    int i;
+
+    for (i = 0; i < UI_W; i++)
+        uiText(i, KEYS_Y - 1, UI_PANEL_LO, UI_KEEP, "▄");
+    uiFill(0, KEYS_Y, UI_W, 2, UI_PANEL_LO);
+    uiKeys(2, KEYS_Y, 2, first);
+    if (second[0] != '\0')
+        uiKeys(2, KEYS_Y + 1, 2, second);
+}
+
+/*
+    This function draws a one-line message in a colored strip. An empty message
+    draws nothing.
+    @param (int) x, y, w: position and width
+    @param (const char *) text: the message
+*/
+static void drawNotice(int x, int y, int w, const char *text)
+{
+    if (text[0] != '\0')
+    {
+        uiFill(x, y, w, 1, UI_MULT);
+        uiTextIn(x, y, w, 0, UI_WHITE, UI_KEEP, text);
+    }
+}
+
+/*
+    This function draws a menu button with a darker lower edge.
+    @param (int) x, y, w: position and width
+    @param (int) active: 1 if it is highlighted
+    @param (const char *) text: the label
+*/
+static void drawButton(int x, int y, int w, int active, const char *text)
+{
+    int i, bg;
+
+    bg = active ? UI_GOLD : UI_PANEL_HI;
+    uiFill(x, y, w, 1, bg);
+    uiBold(x + 1, y, UI_MULT, UI_KEEP, active ? ">" : " ");
+    uiTextIn(x + 3, y, w - 4, -1, active ? UI_INK : UI_WHITE, UI_KEEP, text);
+    for (i = 0; i < w; i++)
+        uiText(x + i, y + 1, uiMix(bg, 0x000000, 45), UI_KEEP, "▀");
+}
+
+/*
+    This function returns the color that stands for a Joker's level.
+    @param (int) id: a JK_ value
+    @return (int) blue for card-level, red for hand-level, purple for special.
+*/
+static int jokerColor(int id)
+{
+    int color;
+
+    color = UI_PANEL_HI;
+    if (JOKER_TABLE[id].level == LEVEL_CARD)
+        color = UI_CHIPS;
+    else if (JOKER_TABLE[id].level == LEVEL_HAND)
+        color = UI_MULT;
+    else if (JOKER_TABLE[id].level == LEVEL_SPECIAL)
+        color = UI_PURPLE;
+
+    return color;
+}
+
+/*
+    This function writes a Joker's effect in at most 10 characters, for its
+    tile. It is a label only: the real values are in the scoring engine.
+    @param (char *) buf: where the text is stored
+    @param (size_t) size: size of buf
+    @param (int) id: a JK_ value
+*/
+static void jokerTag(char *buf, size_t size, int id)
+{
+    static const char *tags[JK_COUNT] = {
+        "", "", "", "", "",
+        "+30 Chips", "+4 Mult", "+31 Chips", "+10c +4m", "+8 Mult", "+20c +4m",
+        "x2 Mult", "+4 Mult", "+8 Mult", "+12 Mult", "+10 Mult", "+12 Mult",
+        "+10 Mult", "+50 Chips", "+100 Chips", "+80 Chips", "+100 Chips",
+        "+80 Chips", "x2 Mult", "x3 Mult", "x4 Mult", "x3 Mult", "x2 Mult",
+        "+20 Mult", "+3m each", "copies >"
+    };
+    static const int suits[5] = {0, DIAMONDS, HEARTS, SPADES, CLUBS};
+
+    if (id >= JK_GREEDY && id <= JK_GLUTTONOUS)
+        snprintf(buf, size, "+3 Mult %s", suitText(suits[id], gSettings.unicode));
+    else
+        snprintf(buf, size, "%s", tags[id]);
+}
+
+/*
+    This function draws one Joker as a colored tile, 10 columns by 3 rows.
+    @param (int) x, y: top-left corner
+    @param (int) id: a JK_ value (JK_NONE draws an empty slot)
+    @param (int) active: 1 if this slot is being chosen
+*/
+static void drawJokerTile(int x, int y, int id, int active)
+{
+    char first[24];
+    char tag[24];
+    const char *rest;
+    int bg, len;
+
+    bg = jokerColor(id);
+    uiShadow(x, y, 10, 3);
+    uiFill(x, y, 10, 3, bg);
+
+    if (id == JK_NONE)
+        uiTextIn(x, y + 1, 10, 0, active ? UI_GOLD : UI_MUTED, UI_KEEP, active ? "choosing" : "empty");
+    else
+    {
+        rest = strchr(jokerName(id), ' ');
+        len = rest != NULL ? (int)(rest - jokerName(id)) : (int)strlen(jokerName(id));
+        snprintf(first, sizeof(first), "%.*s", len, jokerName(id));
+        uiTextIn(x, y, 10, 0, UI_WHITE, UI_KEEP, first);
+        if (rest != NULL)
+            uiTextIn(x, y + 1, 10, 0, UI_WHITE, UI_KEEP, rest + 1);
+        jokerTag(tag, sizeof(tag), id);
+        uiFill(x, y + 2, 10, 1, uiMix(bg, 0x000000, 45));
+        uiTextIn(x, y + 2, 10, 0, UI_GOLD, UI_KEEP, tag);
+    }
+    if (active)
+    {
+        uiBold(x, y + 1, UI_GOLD, UI_KEEP, ">");
+        uiBold(x + 9, y + 1, UI_GOLD, UI_KEEP, "<");
+    }
+}
+
+/*
+    This function draws the row of held Jokers with a heading.
+    @param (const Session *) s: the session
+    @param (int) x, y: top-left corner (4 rows are used)
+    @param (int) active: the slot being chosen, or -1
+*/
+static void drawJokerRow(const Session *s, int x, int y, int active)
+{
+    char line[40];
+    int i;
+
+    snprintf(line, sizeof(line), "Jokers (%d/%d)", s->numJokers, MAX_JOKERS);
+    uiBold(x, y, UI_WHITE, UI_KEEP, line);
+    for (i = 0; i < s->numJokers; i++)
+        drawJokerTile(x + 11 * i, y + 1, s->jokers[i], i == active);
+}
+
+/*
+    This function draws the panel with the total, money and deck.
+    @param (const Session *) s: the session
+*/
+static void drawRunPanel(const Session *s)
+{
+    char line[60];
+
+    uiPanel(SIDE_X, 3, SIDE_W, 7, UI_EDGE, "RUN");
+    snprintf(line, sizeof(line), "Total: %d", s->total);
+    uiBold(SIDE_X + 1, 4, UI_GOLD, UI_KEEP, line);
+    snprintf(line, sizeof(line), "Money: $%d", s->money);
+    uiBold(SIDE_X + 1, 5, UI_GREEN, UI_KEEP, line);
+    snprintf(line, sizeof(line), "Hands played: %d", s->rounds);
+    uiText(SIDE_X + 1, 6, UI_WHITE, UI_KEEP, line);
+    snprintf(line, sizeof(line), "Deck: %d cards left", deckLeft(s));
+    uiText(SIDE_X + 1, 7, UI_WHITE, UI_KEEP, line);
+    uiMeter(SIDE_X + 1, 8, SIDE_W - 2, deckLeft(s), 52, 0x1F8A7C, UI_CYAN);
+}
+
+/* What the calculator panel shows. The max values are what full bars mean. */
+typedef struct {
+    const char *hand;
+    const char *note;
+    int baseChips, baseMult;
+    int chips, mult, score;
+    int maxChips, maxMult, maxScore;
+    const char *barTitle;
+} Calculator;
+
+/*
+    This function draws the Chips x Mult calculator.
+    @param (const Calculator *) c: the values to show
+*/
+static void drawCalculator(const Calculator *c)
+{
+    const int x = SIDE_X + 1;
+    const int y = 11;
+    const int w = SIDE_W - 2;
+    char line[60];
+
+    uiPanel(SIDE_X, y, SIDE_W, 15, UI_EDGE, "SCORE");
+    uiTextIn(x, y + 1, w, 0, UI_WHITE, UI_KEEP, c->hand);
+    uiTextIn(x, y + 2, w, 0, UI_MUTED, UI_KEEP, c->note);
+
+    snprintf(line, sizeof(line), "%d", c->chips);
+    uiPill(x, y + 3, 9, UI_CHIPS, UI_WHITE, "CHIPS", line);
+    uiTextIn(x + 9, y + 4, 2, 0, UI_GOLD, UI_KEEP, "x");
+    snprintf(line, sizeof(line), "%d", c->mult);
+    uiPill(x + 11, y + 3, 9, UI_MULT, UI_WHITE, "MULT", line);
+    snprintf(line, sizeof(line), "Base %d x %d", c->baseChips, c->baseMult);
+    if (c->baseChips > 0)
+        uiTextIn(x, y + 6, w, 0, UI_MUTED, UI_KEEP, line);
+
+    snprintf(line, sizeof(line), "= %d", c->score);
+    uiPill(x, y + 7, w, UI_GOLD, UI_INK, "SCORE", line);
+
+    uiTextIn(x, y + 10, w, 0, UI_MUTED, UI_KEEP, c->barTitle);
+    uiText(x, y + 11, UI_CHIPS_HI, UI_KEEP, "Chips");
+    uiMeter(x + 6, y + 11, w - 6, c->chips, c->maxChips, UI_CHIPS, UI_CHIPS_HI);
+    uiText(x, y + 12, UI_MULT_HI, UI_KEEP, "Mult");
+    uiMeter(x + 6, y + 12, w - 6, c->mult, c->maxMult, UI_MULT, UI_MULT_HI);
+    uiText(x, y + 13, UI_GOLD, UI_KEEP, "Score");
+    uiMeter(x + 6, y + 13, w - 6, c->score, c->maxScore, UI_GOLD_LO, UI_GOLD);
 }
 
 /* ---- Reusable screens ---- */
@@ -1267,32 +1423,31 @@ static const char *jokerName(int id)
 static int menuLoop(const char *title, const char *subtitle, const char **items,
                     int count, int start)
 {
-    int sel, key, result, i;
+    const int x = 10;
+    const int w = 60;
+    int sel, key, result, i, h, y;
     char line[160];
 
     sel = start;
     result = -2;
-    clearScreen();
+    h = count * 2 + 6;
+    y = 3 + (24 - h) / 2;
 
     while (result == -2)
     {
-        frameBegin();
-        rowTitle(title);
-        rowBlank();
-        rowPrint(I_COLOR_CYAN, subtitle);
-        rowBlank();
+        uiBegin(UI_THEME_FELT);
+        uiHeader(title);
+        uiPanel(x, y, w, h, UI_GOLD, title);
+        uiWrap(x + 3, y + 2, w - 6, 2, UI_WHITE, UI_KEEP, subtitle);
 
         for (i = 0; i < count; i++)
         {
-            snprintf(line, sizeof(line), "   %s %d. %s", i == sel ? ">" : " ", i + 1,
-                     items[i]);
-            rowPrint(i == sel ? I_COLOR_YELLOW : I_COLOR_GREEN, line);
+            snprintf(line, sizeof(line), "%d. %s", i + 1, items[i]);
+            drawButton(x + 3, y + 5 + 2 * i, w - 6, i == sel, line);
         }
 
-        rowBlank();
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Up/Down: move    Enter: select    1-9: quick pick    Esc: back");
-        frameEnd();
+        drawControls("↑↓=Move|Enter=Select|1-9=Quick pick|Esc=Back", "");
+        uiEnd();
 
         key = readKey();
         if (key == KB_UP)
@@ -1354,26 +1509,23 @@ static int readNumber(const char *title, const char *prompt, int maxValue, int *
     len = 0;
     done = 0;
     confirmed = 0;
-    clearScreen();
 
     while (!done)
     {
-        frameBegin();
-        rowTitle(title);
-        rowBlank();
-        rowPrint(I_COLOR_CYAN, prompt);
-        rowBlank();
+        uiBegin(UI_THEME_FELT);
+        uiHeader(title);
+        uiPanel(10, 9, 60, 11, UI_GOLD, title);
+        uiWrap(13, 11, 54, 2, UI_WHITE, UI_KEEP, prompt);
         if (len == 0)
-            snprintf(line, sizeof(line), "   > _");
+            snprintf(line, sizeof(line), " > _");
         else
-            snprintf(line, sizeof(line), "   > %d_", value);
-        rowPrint(I_COLOR_YELLOW, line);
-        snprintf(line, sizeof(line), "   (0 to %d)", maxValue);
-        rowPrint(I_COLOR_BLUE, line);
-        rowBlank();
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Type digits    Backspace: delete    Enter: confirm    Esc: cancel");
-        frameEnd();
+            snprintf(line, sizeof(line), " > %d_", value);
+        uiFill(13, 14, 54, 3, UI_PANEL_LO);
+        uiBold(14, 15, UI_GOLD, UI_KEEP, line);
+        snprintf(line, sizeof(line), "(0 to %d)", maxValue);
+        uiText(13, 18, UI_MUTED, UI_KEEP, line);
+        drawControls("0-9=Type|Backspace=Delete|Enter=Confirm|Esc=Cancel", "");
+        uiEnd();
 
         key = readKey();
         if (key >= '0' && key <= '9')
@@ -1410,8 +1562,6 @@ static int readNumber(const char *title, const char *prompt, int maxValue, int *
 /*                              SCREENS                               */
 /* ------------------------------------------------------------------ */
 
-static Settings gSettings;
-
 /*
     This function sets the settings to their defaults.
 */
@@ -1425,68 +1575,45 @@ static void initSettings(void)
 }
 
 /*
-    This function writes the names of some of the held Jokers, separated by " | ".
-    @param (const Session *) s: the session
-    @param (int) from: first slot to include (0-based)
-    @param (int) to: last slot to include (0-based, inclusive)
-    @param (char *) buf: where the text is stored
-    @param (size_t) size: size of buf
-*/
-static void buildJokerText(const Session *s, int from, int to, char *buf, size_t size)
-{
-    size_t len;
-    int i, written;
-
-    buf[0] = '\0';
-    len = 0;
-
-    for (i = from; i <= to && i < s->numJokers; i++)
-    {
-        written = snprintf(buf + len, size - len, "%s%s", i > from ? " | " : "",
-                           jokerName(s->jokers[i]));
-        if (written > 0)
-            len += (size_t)written;
-        if (len >= size)
-            len = size - 1;
-    }
-}
-
-/*
     This function shows the "how to play" screen.
 */
 static void showHelp(void)
 {
     static const char *lines[] = {
-        " 1. Choose your Jokers. You start with 3; Settings changes that (1 to 5).",
-        " 2. Enter the 8 cards you were dealt on the card grid.",
-        " 3. Highlight cards and press Space to select 1 to 5 of them. The hand and",
-        "    the score are previewed live as you select.",
-        " 4. Press Enter to play. The score is shown step by step and added to the",
-        "    running total. Then enter the cards you drew to refill your hand.",
+        "1. Choose your Jokers. You start with 3; Settings changes that (1 to 5).",
+        "2. Enter the 8 cards you were dealt on the card grid.",
+        "3. Select 1 to 5 cards with Space or the number keys. The hand and the",
+        "   score are previewed live. Best Play shows the highest-scoring choice.",
+        "4. Press Enter to play. The score is shown step by step and added to the",
+        "   running total. Then enter the cards you drew to refill your hand.",
         "",
-        " SCORING   Score = Chips x Mult, starting from the poker hand's base values.",
-        "  - Each scored card adds its Chips (2-10 = rank, J/Q/K = 10, Ace = 11).",
-        "  - Card-level Jokers trigger right after each scored card, left to right.",
-        "  - Hand-level Jokers trigger once, after all cards, left to right.",
-        "  - Blueprint copies the nearest non-Blueprint Joker to its right.",
-        "  - Settings: all played cards score (course spec) or only the cards that",
-        "    form the hand score (real Balatro, the default).",
+        "SCORING   Score = Chips x Mult, starting from the poker hand's base values.",
+        " - Each scored card adds its Chips (2-10 = rank, J/Q/K = 10, Ace = 11).",
+        " - Card-level Jokers trigger right after each scored card, left to right.",
+        " - Hand-level Jokers trigger once, after all cards, left to right.",
+        " - Blueprint copies the nearest non-Blueprint Joker to its right.",
+        " - Settings: all played cards score (course spec) or only the cards that",
+        "   form the hand score (real Balatro, the default).",
         "",
-        " KEYS   Arrows move   Space select   Enter confirm/play   Esc back   H help"
+        "KEYS   Arrows move   Space or 1-8 select   B best play   Enter play",
+        "       D discard   Esc back   H help"
     };
-    int i, count;
+    int i, count, heading;
 
     count = (int)(sizeof(lines) / sizeof(lines[0]));
-    clearScreen();
-    frameBegin();
-    rowTitle("HOW TO PLAY");
-    rowBlank();
-    for (i = 0; i < count; i++)
-        rowPrint(I_COLOR_WHITE, lines[i]);
-    rowBlank();
-    rowPrint(I_COLOR_GREEN, " Press any key to go back");
-    frameEnd();
-    readKey();
+    do
+    {
+        uiBegin(UI_THEME_FELT);
+        uiHeader("HOW TO PLAY");
+        uiPanel(1, 4, 78, count + 4, UI_GOLD, "HOW TO PLAY");
+        for (i = 0; i < count; i++)
+        {
+            heading = strncmp(lines[i], "SCORING", 7) == 0 || strncmp(lines[i], "KEYS", 4) == 0;
+            uiText(3, 6 + i, heading ? UI_CYAN : UI_WHITE, UI_KEEP, lines[i]);
+        }
+        drawControls("Any key=Go back", "");
+        uiEnd();
+    } while (readKey() == KB_RESIZE);
 }
 
 /*
@@ -1495,53 +1622,46 @@ static void showHelp(void)
 */
 static void settingsScreen(void)
 {
+    static const char *labels[6] = {"Scoring rule", "Score animation", "Card suits",
+                                    "Starting Jokers", "Hand sorting", "Back"};
     int sel, key, done, i;
     char line[160];
     char value[80];
 
     sel = 0;
     done = 0;
-    clearScreen();
 
     while (!done)
     {
-        frameBegin();
-        rowTitle("SETTINGS");
-        rowBlank();
+        uiBegin(UI_THEME_FELT);
+        uiHeader("SETTINGS");
+        uiPanel(3, 5, 74, 19, UI_GOLD, "SETTINGS");
 
         for (i = 0; i < 6; i++)
         {
+            value[0] = '\0';
             if (i == 0)
-            {
-                snprintf(value, sizeof(value), "%s", gSettings.scoreAll
+                snprintf(value, sizeof(value), "< %s >", gSettings.scoreAll
                     ? "All played cards score (course spec)"
                     : "Only cards in the hand score (real Balatro)");
-                snprintf(line, sizeof(line), "   %s Scoring rule        < %s >", i == sel ? ">" : " ", value);
-            }
             else if (i == 1)
-                snprintf(line, sizeof(line), "   %s Score animation     < %s >", i == sel ? ">" : " ",
-                         SPEED_NAMES[gSettings.animSpeed]);
+                snprintf(value, sizeof(value), "< %s >", SPEED_NAMES[gSettings.animSpeed]);
             else if (i == 2)
-                snprintf(line, sizeof(line), "   %s Card suits          < %s >", i == sel ? ">" : " ",
-                         gSettings.unicode ? "Symbols (\xE2\x99\xA0 \xE2\x99\xA5 \xE2\x99\xA6 \xE2\x99\xA3)" : "Letters (S H D C)");
+                snprintf(value, sizeof(value), "< %s >", gSettings.unicode
+                    ? "Symbols (\xE2\x99\xA0 \xE2\x99\xA5 \xE2\x99\xA6 \xE2\x99\xA3)" : "Letters (S H D C)");
             else if (i == 3)
-                snprintf(line, sizeof(line), "   %s Starting Jokers    < %d >", i == sel ? ">" : " ",
-                         gSettings.startSlots);
+                snprintf(value, sizeof(value), "< %d >", gSettings.startSlots);
             else if (i == 4)
-                snprintf(line, sizeof(line), "   %s Hand sorting        < %s >", i == sel ? ">" : " ",
-                         SORT_NAMES[gSettings.sortMode]);
-            else
-                snprintf(line, sizeof(line), "   %s Back", i == sel ? ">" : " ");
+                snprintf(value, sizeof(value), "< %s >", SORT_NAMES[gSettings.sortMode]);
 
-            rowPrint(i == sel ? I_COLOR_YELLOW : I_COLOR_GREEN, line);
+            snprintf(line, sizeof(line), "%-17s%s", labels[i], value);
+            drawButton(5, 7 + 2 * i, 70, i == sel, line);
         }
 
-        rowBlank();
-        rowPrint(I_COLOR_CYAN, " Settings apply to the next session you start (suits and animation apply at once).");
-        rowBlank();
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Up/Down: choose    Left/Right: change    Esc or Enter on Back: return");
-        frameEnd();
+        uiWrap(6, 20, 68, 2, UI_MUTED, UI_KEEP,
+               "Settings apply to the next session you start (suits and animation apply at once).");
+        drawControls("↑↓=Choose|←→=Change|Esc=Back", "");
+        uiEnd();
 
         key = readKey();
         if (key == KB_UP)
@@ -1573,24 +1693,24 @@ static void settingsScreen(void)
 
 /*
     This function lets the player choose a Joker from the full list. The list
-    scrolls, and the highlighted Joker's effect is described below it.
+    scrolls, and the highlighted Joker's effect is described beside it.
     @param (const char *) heading: the screen title
-    @param (const char *) chosenLine: a line showing the Jokers chosen so far
+    @param (const Session *) s: the session, to show the Jokers chosen so far
+    @param (int) slot: the slot being filled (0-based)
     @param (int) current: the Joker highlighted first (JK_NONE for the first one)
     @return (int) the chosen Joker id, or -1 if the player pressed Esc.
 */
-static int pickJoker(const char *heading, const char *chosenLine, int current)
+static int pickJoker(const char *heading, const Session *s, int slot, int current)
 {
-    const int visible = 12;
+    const int visible = 16;
     const int total = JK_COUNT - 1;
-    int sel, top, key, result, i, idx, id;
+    int sel, top, key, result, i, id, bg;
     char line[160];
     const char *levelText;
 
     sel = (current >= 1 && current < JK_COUNT) ? current - 1 : 0;
     top = 0;
     result = -2;
-    clearScreen();
 
     while (result == -2)
     {
@@ -1599,35 +1719,47 @@ static int pickJoker(const char *heading, const char *chosenLine, int current)
         if (sel >= top + visible)
             top = sel - visible + 1;
 
-        frameBegin();
-        rowTitle(heading);
-        rowPrint(I_COLOR_CYAN, chosenLine);
+        uiBegin(UI_THEME_FELT);
+        uiHeader(heading);
+        drawJokerRow(s, 2, 3, slot);
 
+        uiPanel(1, 8, 45, visible + 2, UI_EDGE, "JOKERS");
         for (i = 0; i < visible; i++)
         {
-            idx = top + i;
-            if (idx < total)
-            {
-                id = idx + 1;
-                levelText = JOKER_TABLE[id].level == LEVEL_CARD ? "card-level"
-                          : JOKER_TABLE[id].level == LEVEL_HAND ? "hand-level" : "special";
-                snprintf(line, sizeof(line), "   %s %2d. %-18s %s", idx == sel ? ">" : " ",
-                         id, JOKER_TABLE[id].name, levelText);
-                rowPrint(idx == sel ? I_COLOR_YELLOW : I_COLOR_GREEN, line);
-            }
-            else
-                rowBlank();
+            id = top + i + 1;
+            levelText = JOKER_TABLE[id].level == LEVEL_CARD ? "card-level"
+                      : JOKER_TABLE[id].level == LEVEL_HAND ? "hand-level" : "special";
+            if (id - 1 == sel)
+                uiFill(2, 9 + i, 42, 1, UI_GOLD);
+            uiText(3, 9 + i, jokerColor(id), UI_KEEP, "█");
+            snprintf(line, sizeof(line), "%s %2d. %-18s %s", id - 1 == sel ? ">" : " ",
+                     id, jokerName(id), levelText);
+            uiText(5, 9 + i, id - 1 == sel ? UI_INK : UI_WHITE, UI_KEEP, line);
+            uiText(44, 9 + i, i == sel * (visible - 1) / (total - 1) ? UI_GOLD : UI_PANEL_HI,
+                   UI_KEEP, "█");
         }
 
-        rowDivider();
         id = sel + 1;
-        snprintf(line, sizeof(line), " %s   (%d of %d)", JOKER_TABLE[id].name, id, total);
-        rowPrint(I_COLOR_YELLOW, line);
-        snprintf(line, sizeof(line), " %s", JOKER_TABLE[id].desc);
-        rowPrint(I_COLOR_WHITE, line);
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Up/Down: browse    Left/Right: jump 6    Enter: choose    Esc: back");
-        frameEnd();
+        bg = jokerColor(id);
+        snprintf(line, sizeof(line), "%d OF %d", id, total);
+        uiPanel(48, 8, 31, visible + 2, bg == UI_CHIPS ? UI_CHIPS_HI : bg == UI_MULT ? UI_MULT_HI : UI_CYAN, line);
+        uiShadow(55, 10, 17, 7);
+        uiFill(55, 10, 17, 7, bg);
+        for (i = 0; i < 17; i++)
+        {
+            uiText(55 + i, 10, uiMix(bg, UI_WHITE, 35), UI_KEEP, i % 2 ? "▀" : "▄");
+            uiText(55 + i, 16, uiMix(bg, 0x000000, 40), UI_KEEP, i % 2 ? "▄" : "▀");
+        }
+        uiTextIn(55, 12, 17, 0, UI_WHITE, UI_KEEP, jokerName(id));
+        jokerTag(line, sizeof(line), id);
+        uiFill(57, 14, 13, 1, uiMix(bg, 0x000000, 45));
+        uiTextIn(57, 14, 13, 0, UI_GOLD, UI_KEEP, line);
+        uiWrap(50, 19, 27, 3, UI_WHITE, UI_KEEP, JOKER_TABLE[id].desc);
+        uiText(50, 23, UI_MUTED, UI_KEEP, JOKER_TABLE[id].level == LEVEL_CARD ? "Triggers per scored card"
+               : JOKER_TABLE[id].level == LEVEL_HAND ? "Triggers once per hand" : "Takes on that Joker's level");
+
+        drawControls("↑↓=Browse|←→=Jump 6|Enter=Choose|Esc=Back", "");
+        uiEnd();
 
         key = readKey();
         if (key == KB_UP)
@@ -1658,8 +1790,6 @@ static int selectJokers(Session *s, int slots)
 {
     int slot, pick, i;
     char heading[80];
-    char chosen[240];
-    char names[200];
 
     s->numJokers = slots;
     for (i = 0; i < MAX_JOKERS; i++)
@@ -1668,11 +1798,8 @@ static int selectJokers(Session *s, int slots)
     slot = 0;
     while (slot >= 0 && slot < slots)
     {
-        snprintf(heading, sizeof(heading), "SELECT JOKER FOR SLOT %d OF %d", slot + 1, slots);
-        buildJokerText(s, 0, slots - 1, names, sizeof(names));
-        snprintf(chosen, sizeof(chosen), " Your Jokers: %s", names);
-
-        pick = pickJoker(heading, chosen, s->jokers[slot]);
+        snprintf(heading, sizeof(heading), "CHOOSE JOKER %d OF %d", slot + 1, slots);
+        pick = pickJoker(heading, s, slot, s->jokers[slot]);
         if (pick < 0)
             slot--;
         else
@@ -1694,8 +1821,6 @@ static void editJokers(Session *s)
     char labels[MAX_JOKERS + 3][80];
     const char *items[MAX_JOKERS + 3];
     char heading[80];
-    char chosen[240];
-    char names[200];
     int count, sel, choice, done, addIdx, remIdx, doneIdx, pick, i;
 
     sel = 0;
@@ -1738,9 +1863,7 @@ static void editJokers(Session *s)
         else if (choice < s->numJokers)
         {
             snprintf(heading, sizeof(heading), "REPLACE JOKER IN SLOT %d", choice + 1);
-            buildJokerText(s, 0, s->numJokers - 1, names, sizeof(names));
-            snprintf(chosen, sizeof(chosen), " Your Jokers: %s", names);
-            pick = pickJoker(heading, chosen, s->jokers[choice]);
+            pick = pickJoker(heading, s, choice, s->jokers[choice]);
             if (pick > 0)
                 s->jokers[choice] = pick;
         }
@@ -1749,9 +1872,7 @@ static void editJokers(Session *s)
             s->jokers[s->numJokers] = JK_NONE;
             s->numJokers++;
             snprintf(heading, sizeof(heading), "NEW JOKER FOR SLOT %d", s->numJokers);
-            buildJokerText(s, 0, s->numJokers - 1, names, sizeof(names));
-            snprintf(chosen, sizeof(chosen), " Your Jokers: %s", names);
-            pick = pickJoker(heading, chosen, JK_NONE);
+            pick = pickJoker(heading, s, s->numJokers - 1, JK_NONE);
             if (pick > 0)
                 s->jokers[s->numJokers - 1] = pick;
             else
@@ -1788,6 +1909,7 @@ static int pickCards(const char *title, const char *subtitle, int need,
     int selCount, curSuit, curRank, key, done, confirmed, i, suit, rank, style;
     int found;
     char msg[120];
+    char line[40];
 
     for (i = 0; i < blockedCount; i++)
         isBlocked[blocked[i].suit][blocked[i].rank] = 1;
@@ -1798,52 +1920,63 @@ static int pickCards(const char *title, const char *subtitle, int need,
     done = 0;
     confirmed = 0;
     msg[0] = '\0';
-    clearScreen();
 
     while (!done)
     {
-        frameBegin();
-        rowTitle(title);
-        rowPrint(I_COLOR_CYAN, subtitle);
-        rowBlank();
+        uiBegin(UI_THEME_FELT);
+        uiHeader(title);
+        uiTextIn(0, 4, UI_W, 0, UI_WHITE, UI_KEEP, subtitle);
 
         for (suit = 1; suit <= 4; suit++)
         {
-            rowBegin();
-            iSetColor(suitColor(suit));
-            printf("  %s ", suitText(suit, gSettings.unicode));
+            uiFill(4, 7 + 3 * (suit - 1), 3, 1, UI_CREAM);
+            uiTextIn(4, 7 + 3 * (suit - 1), 3, 0, uiSuitColor(suit), UI_KEEP,
+                     suitText(suit, gSettings.unicode));
             for (rank = 2; rank <= 14; rank++)
             {
                 if (isBlocked[suit][rank])
-                    style = CELL_BLOCKED;
+                    style = UI_CARD_BLOCKED;
                 else if (picked[suit][rank])
-                    style = (suit == curSuit && rank == curRank) ? CELL_BOTH : CELL_SELECTED;
-                else if (suit == curSuit && rank == curRank)
-                    style = CELL_CURSOR;
+                    style = UI_CARD_SELECTED;
                 else if (s->used[suit][rank])
-                    style = CELL_DIM;
+                    style = UI_CARD_DIM;
                 else
-                    style = CELL_NORMAL;
-                printCardCell(makeCard(rank, suit), style, gSettings.unicode);
+                    style = UI_CARD_NORMAL;
+                uiMiniCard(GRID_X + 5 * (rank - 2), 6 + 3 * (suit - 1), rankText(rank),
+                           suitText(suit, gSettings.unicode), suit, style);
             }
-            rowEnd();
         }
 
-        rowBlank();
-        rowBegin();
-        iSetColor(I_COLOR_WHITE);
-        printf(" Picked %d of %d: ", selCount, need);
-        for (i = 0; i < selCount; i++)
-            printCardCell(sel[i], CELL_NORMAL, gSettings.unicode);
-        rowEnd();
-        rowPrint(I_COLOR_YELLOW, msg);
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Arrows: move   Enter/Space: pick   Backspace: undo   C: confirm   Esc: cancel");
-        rowPrint(I_COLOR_BLUE, " -- = already in your hand      dim = played or discarded since the last reshuffle");
-        frameEnd();
+        /* The highlighted card goes last, so its glow is on top */
+        if (picked[curSuit][curRank])
+            style = UI_CARD_BOTH;
+        else
+            style = UI_CARD_CURSOR;
+        uiMiniCard(GRID_X + 5 * (curRank - 2), 6 + 3 * (curSuit - 1),
+                   isBlocked[curSuit][curRank] ? "--" : rankText(curRank),
+                   isBlocked[curSuit][curRank] ? "" : suitText(curSuit, gSettings.unicode),
+                   curSuit, style);
+
+        snprintf(line, sizeof(line), "Picked %d of %d", selCount, need);
+        uiPanel(4, 19, 72, 4, selCount == need ? UI_GOLD : UI_EDGE, line);
+        for (i = 0; i < need; i++)
+        {
+            if (i < selCount)
+                uiChipCard(7 + 6 * i, 20, rankText(sel[i].rank),
+                           suitText(sel[i].suit, gSettings.unicode), sel[i].suit);
+            else
+                uiText(7 + 6 * i, 20, UI_EDGE, UI_KEEP, "░░░░░");
+        }
+        uiMeter(7, 21, 66, selCount, need, UI_GOLD_LO, UI_GOLD);
+        drawNotice(4, 24, 72, msg);
+        uiTextIn(0, 25, UI_W, 0, UI_WHITE, UI_KEEP,
+                 "-- in your hand     * picked     gray = played or discarded");
+        drawControls("←→↑↓=Move|Enter/Space=Pick|Backspace=Undo|C=Confirm|Esc=Cancel", "");
+        uiEnd();
 
         key = readKey();
-        msg[0] = '\0';
+        if (key != KB_RESIZE)
+            msg[0] = '\0';
 
         if (key == KB_LEFT)
             curRank = (curRank == 2) ? 14 : curRank - 1;
@@ -1997,42 +2130,56 @@ static void effectText(Effect fx, char *buf, size_t size)
 }
 
 /*
-    This function writes one line of the score log for a step.
-    @param (char *) buf: where the text is stored
-    @param (size_t) size: size of buf
+    This function writes one line of the score log for a step, in two parts: what
+    triggered, and what it added.
+    @param (char *) what: where the first part is stored
+    @param (size_t) whatSize: size of what
+    @param (char *) fx: where the second part is stored
+    @param (size_t) fxSize: size of fx
     @param (const Step *) st: the step
     @param (const Card *) played: the played cards
     @param (const ScoreResult *) res: the score result (for the base line)
 */
-static void describeStep(char *buf, size_t size, const Step *st, const Card *played,
-                         const ScoreResult *res)
+static void describeStep(char *what, size_t whatSize, char *fx, size_t fxSize,
+                         const Step *st, const Card *played, const ScoreResult *res)
 {
     char card[16];
-    char fx[80];
 
-    effectText(st->fx, fx, sizeof(fx));
+    effectText(st->fx, fx, fxSize);
+    if (st->cardIdx >= 0)
+        cardToText(card, sizeof(card), played[st->cardIdx], gSettings.unicode);
 
     if (st->kind == STEP_BASE)
-        snprintf(buf, size, " %s: %d Chips x %d Mult", HAND_NAMES[res->info.hand],
-                 res->baseChips, res->baseMult);
+    {
+        snprintf(what, whatSize, "%s", HAND_NAMES[res->info.hand]);
+        snprintf(fx, fxSize, "%d Chips x %d Mult", res->baseChips, res->baseMult);
+    }
     else if (st->kind == STEP_CARD)
-    {
-        cardToText(card, sizeof(card), played[st->cardIdx], gSettings.unicode);
-        snprintf(buf, size, " %s scores: +%d Chips", card, st->fx.addChips);
-    }
+        snprintf(what, whatSize, "%s scores", card);
     else if (st->kind == STEP_CARD_JOKER)
-    {
-        cardToText(card, sizeof(card), played[st->cardIdx], gSettings.unicode);
-        snprintf(buf, size, "    %s%s on %s: %s", st->viaBlueprint ? "Blueprint > " : "",
-                 jokerName(st->jokerId), card, fx);
-    }
+        snprintf(what, whatSize, "  %s%s on %s", st->viaBlueprint ? "Blueprint > " : "",
+                 jokerName(st->jokerId), card);
     else
-        snprintf(buf, size, " %s%s: %s", st->viaBlueprint ? "Blueprint > " : "",
-                 jokerName(st->jokerId), fx);
+        snprintf(what, whatSize, "%s%s", st->viaBlueprint ? "Blueprint > " : "",
+                 jokerName(st->jokerId));
+}
+
+/*
+    This function returns the color an effect is shown in.
+    @param (Effect) fx: the effect
+    @param (int) onDark: 1 for text on a dark panel, 0 for a filled box
+    @return (int) red if it changes Mult, blue if it only adds Chips.
+*/
+static int effectColor(Effect fx, int onDark)
+{
+    int isMult = fx.addMult != 0 || fx.xMult != 1;
+
+    return isMult ? (onDark ? UI_MULT_HI : UI_MULT) : (onDark ? UI_CHIPS_HI : UI_CHIPS);
 }
 
 /*
     This function draws the scoring screen after a number of steps.
+    @param (const Session *) s: the session, for the held Jokers
     @param (const Card *) played: the played cards
     @param (int) n: how many cards were played
     @param (const ScoreResult *) res: the score result
@@ -2041,13 +2188,18 @@ static void describeStep(char *buf, size_t size, const Step *st, const Card *pla
     @param (int) finished: 1 once the animation is over
     @param (int) newTotal: the running total including this hand
 */
-static void drawScoring(const Card *played, int n, const ScoreResult *res,
-                        const Trace *tr, int shown, int finished, int newTotal)
+static void drawScoring(const Session *s, const Card *played, int n,
+                        const ScoreResult *res, const Trace *tr, int shown,
+                        int finished, int newTotal)
 {
     const int logRows = 8;
     const Step *cur;
-    int i, first, scoringCount, style, active;
+    const Step *st;
+    Calculator calc;
+    int i, x, w, first, scoringCount, style, active;
     char line[200];
+    char fx[80];
+    char note[40];
 
     cur = &tr->steps[shown - 1];
     active = (!finished && cur->cardIdx >= 0) ? cur->cardIdx : -1;
@@ -2055,92 +2207,206 @@ static void drawScoring(const Card *played, int n, const ScoreResult *res,
     for (i = 0; i < n; i++)
         scoringCount += res->info.scoring[i];
 
-    frameBegin();
-    rowTitle("SCORING");
+    uiBegin(UI_THEME_FELT);
+    uiHeader("SCORING");
 
-    rowBegin();
-    printf(" Played : ");
+    /* Left column: the Jokers, lit up as they trigger, and the calculator */
+    uiPanel(SIDE_X, 3, SIDE_W, 7, UI_EDGE, "JOKERS");
+    for (i = 0; i < s->numJokers; i++)
+    {
+        if (!finished && cur->jokerPos == i)
+            uiFill(SIDE_X + 1, 4 + i, SIDE_W - 2, 1, UI_GOLD);
+        uiText(SIDE_X + 1, 4 + i, jokerColor(s->jokers[i]), UI_KEEP, "█");
+        uiBold(SIDE_X + 3, 4 + i, !finished && cur->jokerPos == i ? UI_INK : UI_WHITE,
+               UI_KEEP, jokerName(s->jokers[i]));
+    }
+
+    snprintf(note, sizeof(note), "%d of %d cards score", scoringCount, n);
+    calc.hand = HAND_NAMES[res->info.hand];
+    calc.note = note;
+    calc.baseChips = res->baseChips;
+    calc.baseMult = res->baseMult;
+    calc.chips = cur->chips;
+    calc.mult = cur->mult;
+    calc.score = cur->chips * cur->mult;
+    calc.maxChips = res->chips;
+    calc.maxMult = res->mult;
+    calc.maxScore = res->score;
+    calc.barTitle = finished ? "Final" : "Counting up";
+    drawCalculator(&calc);
+
+    /* Right column: the played cards, the log and the result */
     for (i = 0; i < n; i++)
     {
         if (i == active)
-            style = CELL_ACTIVE;
+            style = UI_CARD_ACTIVE;
         else if (!res->info.scoring[i])
-            style = CELL_DIM;
+            style = UI_CARD_DIM;
         else
-            style = finished || i < active || active < 0 ? CELL_SELECTED : CELL_NORMAL;
-        printCardCell(played[i], style, gSettings.unicode);
-        printf(" ");
+            style = finished || i < active || active < 0 ? UI_CARD_SELECTED : UI_CARD_NORMAL;
+        uiBigCard(MAIN_X + 1 + 11 * i, i == active ? 4 : 5, played[i].rank,
+                  rankText(played[i].rank), suitText(played[i].suit, gSettings.unicode),
+                  played[i].suit, style);
     }
-    rowEnd();
-
-    snprintf(line, sizeof(line), " Hand   : %s   (%d of %d cards score)",
-             HAND_NAMES[res->info.hand], scoringCount, n);
-    rowPrint(I_COLOR_GREEN, line);
-    rowPrint(I_COLOR_BLUE, scoringCount < n
-        ? " Dim cards do not score: only the cards that form the hand count."
-        : "");
-    rowDivider();
-
-    snprintf(line, sizeof(line), " Base   : %d Chips  x  %d Mult", res->baseChips, res->baseMult);
-    rowPrint(I_COLOR_WHITE, line);
-    snprintf(line, sizeof(line), " %s : %d Chips  x  %d Mult", finished ? "Final " : "Now   ",
-             cur->chips, cur->mult);
-    rowPrint(I_COLOR_YELLOW, line);
-    rowDivider();
-
-    first = shown > logRows ? shown - logRows : 0;
-    for (i = 0; i < logRows; i++)
+    if (active >= 0)
     {
-        if (first + i < shown)
-        {
-            describeStep(line, sizeof(line), &tr->steps[first + i], played, res);
-            rowPrint(first + i == shown - 1 ? I_COLOR_YELLOW : I_COLOR_CYAN, line);
-        }
-        else
-            rowBlank();
+        effectText(cur->fx, fx, sizeof(fx));
+        w = uiTextWidth(fx) + 2;
+        x = MAIN_X + 1 + 11 * active + (9 - w) / 2;
+        if (x < MAIN_X) x = MAIN_X;
+        if (x + w > MAIN_X + MAIN_W) x = MAIN_X + MAIN_W - w;
+        uiFill(x, 3, w, 1, effectColor(cur->fx, 0));
+        uiBold(x + 1, 3, UI_WHITE, UI_KEEP, fx);
+    }
+    if (scoringCount < n)
+        uiText(MAIN_X + 1, 13, UI_WHITE, UI_KEEP, "Gray cards do not score: they are not part of the hand.");
+
+    uiPanel(MAIN_X, 14, MAIN_W, logRows + 2, UI_EDGE, "STEP BY STEP");
+    first = shown > logRows ? shown - logRows : 0;
+    for (i = first; i < shown; i++)
+    {
+        st = &tr->steps[i];
+        describeStep(line, sizeof(line), fx, sizeof(fx), st, played, res);
+        if (i == shown - 1 && !finished)
+            uiFill(MAIN_X + 1, 15 + i - first, MAIN_W - 2, 1, UI_PANEL_HI);
+        uiTextIn(MAIN_X + 1, 15 + i - first, MAIN_W - 2, 1,
+                 st->kind == STEP_BASE ? UI_GOLD : effectColor(st->fx, 1), UI_KEEP, fx);
+        uiText(MAIN_X + 1, 15 + i - first, UI_WHITE, UI_KEEP, line);
     }
 
-    rowDivider();
     if (finished)
     {
-        snprintf(line, sizeof(line), " FINAL SCORE: %d x %d = %d      RUNNING TOTAL: %d",
-                 res->chips, res->mult, res->score, newTotal);
-        rowPrint(I_COLOR_YELLOW, line);
-        rowPrint(I_COLOR_GREEN, " Press any key to continue");
+        snprintf(line, sizeof(line), "FINAL SCORE: %d x %d = %d", res->chips, res->mult, res->score);
+        snprintf(fx, sizeof(fx), "RUNNING TOTAL: %d", newTotal);
+        uiPill(MAIN_X, 24, MAIN_W, UI_GOLD, UI_INK, fx, line);
+        drawControls("Any key=Continue", "");
     }
     else
-    {
-        rowBlank();
-        rowPrint(I_COLOR_BLUE, " Press any key to skip the animation");
-    }
-    frameEnd();
+        drawControls("Any key=Skip the animation", "");
+    uiEnd();
 }
 
 /*
     This function shows the score of a played hand step by step.
+    @param (const Session *) s: the session, for the held Jokers
     @param (const Card *) played: the played cards
     @param (int) n: how many cards were played
     @param (const ScoreResult *) res: the score result
     @param (const Trace *) tr: the computation steps
     @param (int) newTotal: the running total including this hand
 */
-static void showScoring(const Card *played, int n, const ScoreResult *res,
-                        const Trace *tr, int newTotal)
+static void showScoring(const Session *s, const Card *played, int n,
+                        const ScoreResult *res, const Trace *tr, int newTotal)
 {
     int shown, ms, skipped;
 
     ms = SPEED_MS[gSettings.animSpeed];
     skipped = (ms == 0);
-    clearScreen();
 
     for (shown = 1; shown <= tr->count && !skipped; shown++)
     {
-        drawScoring(played, n, res, tr, shown, 0, newTotal);
+        drawScoring(s, played, n, res, tr, shown, 0, newTotal);
         skipped = waitOrSkip(ms);
     }
 
-    drawScoring(played, n, res, tr, tr->count, 1, newTotal);
-    readKey();
+    do
+        drawScoring(s, played, n, res, tr, tr->count, 1, newTotal);
+    while (readKey() == KB_RESIZE);
+}
+
+/*
+    This function lists the Jokers that trigger in a play, with what each one
+    adds over the whole hand.
+    @param (const Session *) s: the session
+    @param (const Trace *) tr: the steps of the play
+    @param (char *) buf: where the text is stored
+    @param (size_t) size: size of buf
+*/
+static void buildReason(const Session *s, const Trace *tr, char *buf, size_t size)
+{
+    char fx[80];
+    Effect sum;
+    size_t len;
+    int p, i, written;
+
+    len = 0;
+    snprintf(buf, size, "No Joker triggers on this play.");
+
+    for (p = 0; p < s->numJokers; p++)
+    {
+        sum = makeEffect(0, 0, 1);
+        for (i = 0; i < tr->count; i++)
+            if (tr->steps[i].jokerPos == p)
+            {
+                sum.addChips += tr->steps[i].fx.addChips;
+                sum.addMult += tr->steps[i].fx.addMult;
+                sum.xMult *= tr->steps[i].fx.xMult;
+            }
+
+        if (isActive(sum) && len < size)
+        {
+            effectText(sum, fx, sizeof(fx));
+            written = snprintf(buf + len, size - len, "%s%s %s", len > 0 ? "; " : "Jokers: ",
+                               jokerName(s->jokers[p]), fx);
+            if (written > 0)
+                len += (size_t)written;
+        }
+    }
+}
+
+/*
+    This function draws the Best Play panel under the hand.
+    @param (const Session *) s: the session
+    @param (const BestPlay *) best: the result of findBestPlay()
+    @param (int) isSelected: 1 if the player already selected these cards
+*/
+static void drawBestPlay(const Session *s, const BestPlay *best, int isSelected)
+{
+    const int x = MAIN_X + 2;
+    const int y = 16;
+    const int w = MAIN_W - 4;
+    char line[320];
+    int i, count;
+    size_t len;
+
+    uiPanel(MAIN_X, y, MAIN_W, 10, UI_GOLD, "BEST PLAY");
+    if (!best->found)
+        uiText(x, y + 2, UI_WHITE, UI_KEEP, "Your hand is empty. Press N to enter your cards.");
+    else
+    {
+        uiBold(x, y + 1, UI_GOLD, UI_KEEP, HAND_NAMES[best->res.info.hand]);
+        snprintf(line, sizeof(line), "%d x %d = %d", best->res.chips, best->res.mult, best->res.score);
+        uiTextIn(x, y + 1, w, 1, UI_GOLD, UI_KEEP, line);
+
+        for (i = 0; i < best->n; i++)
+            uiChipCard(x + 6 * i, y + 2, rankText(best->cards[i].rank),
+                       suitText(best->cards[i].suit, gSettings.unicode), best->cards[i].suit);
+        if (isSelected)
+            uiTextIn(x, y + 2, w, 1, UI_GREEN, UI_KEEP, "Selected");
+        else
+            uiKeys(x + w - 13, y + 2, 0, "B=Select it");
+
+        count = 0;
+        for (i = 0; i < best->n; i++)
+            count += best->res.info.scoring[i];
+        snprintf(line, sizeof(line), "Why: base %d x %d, and %d card%s score%s.",
+                 best->res.baseChips, best->res.baseMult, count, count == 1 ? "" : "s",
+                 count == 1 ? "s" : "");
+        uiText(x, y + 4, UI_WHITE, UI_KEEP, line);
+        buildReason(s, &best->trace, line, sizeof(line));
+        uiWrap(x, y + 5, w, 3, UI_CYAN, UI_KEEP, line);
+
+        if (best->nextHand[0] != 0)
+        {
+            snprintf(line, sizeof(line), "Next best: %s %d", HAND_NAMES[best->nextHand[0]],
+                     best->nextScore[0]);
+            len = strlen(line);
+            if (best->nextHand[1] != 0)
+                snprintf(line + len, sizeof(line) - len, ", %s %d",
+                         HAND_NAMES[best->nextHand[1]], best->nextScore[1]);
+            uiText(x, y + 8, UI_MUTED, UI_KEEP, line);
+        }
+    }
 }
 
 /*
@@ -2286,23 +2552,17 @@ static int handScreen(Session *s, int *cursor, int *selected, char *notice,
     Card blocked[HAND_SIZE];
     Card replacement[1];
     ScoreResult res;
+    BestPlay best;
+    Calculator calc;
     char line[320];
     char a[16];
     char b[16];
-    char names[200];
-    int key, result, i, n, needClear, nb, style;
+    int key, result, i, n, nb, style, toggle, isBest;
 
     result = 0;
-    needClear = 1;
 
     while (result == 0)
     {
-        if (needClear)
-        {
-            clearScreen();
-            needClear = 0;
-        }
-
         n = 0;
         for (i = 0; i < s->handCount; i++)
             if (selected[i] && n < MAX_PLAY)
@@ -2310,90 +2570,101 @@ static int handScreen(Session *s, int *cursor, int *selected, char *notice,
         if (n > 0)
             calculateScore(played, n, s->jokers, s->numJokers, gSettings.scoreAll, &res, NULL);
 
-        frameBegin();
-        rowTitle("YOUR HAND");
-
-        snprintf(line, sizeof(line), " Total: %d     Money: $%d     Deck: %d cards left     Hands played: %d",
-                 s->total, s->money, deckLeft(s), s->rounds);
-        rowPrint(I_COLOR_YELLOW, line);
-
-        buildJokerText(s, 0, 2, names, sizeof(names));
-        snprintf(line, sizeof(line), " Jokers : %s", names);
-        rowPrint(I_COLOR_CYAN, line);
-        buildJokerText(s, 3, 4, names, sizeof(names));
-        if (s->numJokers > 3)
-        {
-            snprintf(line, sizeof(line), "          %s", names);
-            rowPrint(I_COLOR_CYAN, line);
-        }
-        else
-            rowBlank();
-        rowDivider();
-
-        snprintf(line, sizeof(line), " Hand (%d/%d)      sorted by: %s", s->handCount, HAND_SIZE,
-                 SORT_NAMES[gSettings.sortMode]);
-        rowPrint(I_COLOR_WHITE, line);
-
-        rowBegin();
-        printf(" ");
+        findBestPlay(s, gSettings.scoreAll, &best);
+        isBest = best.found;
         for (i = 0; i < s->handCount; i++)
-        {
-            if (i == *cursor && selected[i])
-                style = CELL_BOTH;
-            else if (i == *cursor)
-                style = CELL_CURSOR;
-            else if (selected[i])
-                style = CELL_SELECTED;
-            else
-                style = CELL_NORMAL;
-            printCardCell(s->hand[i], style, gSettings.unicode);
-            printf(" ");
-        }
-        rowEnd();
-        rowBlank();
-        rowDivider();
+            if (selected[i] != best.picks[i])
+                isBest = 0;
 
+        uiBegin(UI_THEME_FELT);
+        uiHeader("YOUR HAND");
+        drawRunPanel(s);
+
+        memset(&calc, 0, sizeof(calc));
+        calc.hand = "No cards yet";
+        calc.note = "Select 1 to 5";
+        calc.barTitle = "Against best play";
         if (n > 0)
         {
             nb = 0;
             for (i = 0; i < n; i++)
                 nb += res.info.scoring[i];
-            snprintf(line, sizeof(line), " Selected %d/%d: %s     (%d card%s score)", n, MAX_PLAY,
-                     HAND_NAMES[res.info.hand], nb, nb == 1 ? "" : "s");
-            rowPrint(I_COLOR_GREEN, line);
-            snprintf(line, sizeof(line), " Base %d x %d   ->   Final %d x %d   =   %d",
-                     res.baseChips, res.baseMult, res.chips, res.mult, res.score);
-            rowPrint(I_COLOR_YELLOW, line);
+            snprintf(line, sizeof(line), "%d card%s score%s", nb, nb == 1 ? "" : "s", nb == 1 ? "s" : "");
+            calc.hand = HAND_NAMES[res.info.hand];
+            calc.note = line;
+            calc.baseChips = res.baseChips;
+            calc.baseMult = res.baseMult;
+            calc.chips = res.chips;
+            calc.mult = res.mult;
+            calc.score = res.score;
+            calc.maxChips = best.res.chips;
+            calc.maxMult = best.res.mult;
+            calc.maxScore = best.res.score;
         }
-        else
+        drawCalculator(&calc);
+        drawJokerRow(s, MAIN_X, 3, -1);
+
+        snprintf(line, sizeof(line), "Hand (%d/%d)", s->handCount, HAND_SIZE);
+        uiBold(MAIN_X, 8, UI_WHITE, UI_KEEP, line);
+        snprintf(line, sizeof(line), "sorted by: %s", SORT_NAMES[gSettings.sortMode]);
+        uiTextIn(MAIN_X, 8, MAIN_W, 0, UI_WHITE, UI_KEEP, line);
+        snprintf(line, sizeof(line), "Selected %d/%d", n, MAX_PLAY);
+        uiTextIn(MAIN_X, 8, MAIN_W, 1, n > 0 ? UI_GOLD : UI_WHITE, UI_KEEP, line);
+
+        for (i = 0; i < s->handCount; i++)
         {
-            rowPrint(I_COLOR_WHITE, " Select 1 to 5 cards with Space to preview the hand and score.");
-            rowBlank();
+            if (i == *cursor && selected[i])
+                style = UI_CARD_BOTH;
+            else if (i == *cursor)
+                style = UI_CARD_CURSOR;
+            else if (selected[i])
+                style = UI_CARD_SELECTED;
+            else
+                style = UI_CARD_NORMAL;
+            uiCard(MAIN_X + 7 * i, selected[i] ? 9 : 10, rankText(s->hand[i].rank),
+                   suitText(s->hand[i].suit, gSettings.unicode), s->hand[i].suit, style);
+        }
+        for (i = 0; i < s->handCount; i++)
+        {
+            snprintf(line, sizeof(line), i == *cursor ? "▲ %d ▲" : "%d", i + 1);
+            uiTextIn(MAIN_X + 7 * i, 15, 6, 0, i == *cursor ? UI_CYAN : UI_WHITE, UI_KEEP, line);
         }
 
-        rowPrint(I_COLOR_RED, notice);
-        rowDivider();
-        rowPrint(I_COLOR_WHITE, " Left/Right: move  Space: select  Enter: PLAY  D: discard  E: fix a card");
-        snprintf(line, sizeof(line), " S: sort (%s)  J: Jokers  N: draw cards  M or Esc: menu  H: help",
+        drawBestPlay(s, &best, isBest);
+        drawNotice(MAIN_X, 26, MAIN_W, notice);
+        snprintf(line, sizeof(line), "S=Sort (%s)|E=Fix card|J=Jokers|N=Draw|M=Menu|H=Help",
                  SORT_NAMES[gSettings.sortMode]);
-        rowPrint(I_COLOR_WHITE, line);
-        frameEnd();
+        drawControls("←→=Move|Space=Select|1-8=Toggle|B=Best|Enter=PLAY|D=Discard", line);
+        uiEnd();
 
         key = readKey();
-        notice[0] = '\0';
+        if (key != KB_RESIZE)
+            notice[0] = '\0';
+
+        toggle = -1;
+        if (key == ' ' && s->handCount > 0)
+            toggle = *cursor;
+        else if (key >= '1' && key < '1' + s->handCount)
+            toggle = key - '1';
 
         if (key == KB_LEFT && s->handCount > 0)
             *cursor = (*cursor + s->handCount - 1) % s->handCount;
         else if (key == KB_RIGHT && s->handCount > 0)
             *cursor = (*cursor + 1) % s->handCount;
-        else if (key == ' ' && s->handCount > 0)
+        else if (toggle >= 0)
         {
-            if (selected[*cursor])
-                selected[*cursor] = 0;
+            *cursor = toggle;
+            if (selected[toggle])
+                selected[toggle] = 0;
             else if (n >= MAX_PLAY)
                 snprintf(notice, noticeSize, " You can play or discard at most 5 cards.");
             else
-                selected[*cursor] = 1;
+                selected[toggle] = 1;
+        }
+        else if (key == 'B' && best.found)
+        {
+            for (i = 0; i < HAND_SIZE; i++)
+                selected[i] = best.picks[i];
         }
         else if (key == KB_ENTER)
         {
@@ -2435,13 +2706,9 @@ static int handScreen(Session *s, int *cursor, int *selected, char *notice,
                     selected[i] = 0;
                 snprintf(notice, noticeSize, " Replaced %s with %s.", a, b);
             }
-            needClear = 1;
         }
         else if (key == 'J')
-        {
             editJokers(s);
-            needClear = 1;
-        }
         else if (key == 'N')
         {
             if (s->handCount < HAND_SIZE)
@@ -2450,10 +2717,7 @@ static int handScreen(Session *s, int *cursor, int *selected, char *notice,
                 snprintf(notice, noticeSize, " Your hand is already full.");
         }
         else if (key == 'H')
-        {
             showHelp();
-            needClear = 1;
-        }
         else if (key == 'M' || key == KB_ESC)
             result = ACT_MENU;
     }
@@ -2506,7 +2770,7 @@ static void playSession(void)
 
                 calculateScore(played, n, s.jokers, s.numJokers, gSettings.scoreAll, &res, &trace);
                 newTotal = addToTotal(s.total, res.score);
-                showScoring(played, n, &res, &trace, newTotal);
+                showScoring(&s, played, n, &res, &trace, newTotal);
                 s.total = newTotal;
                 s.rounds++;
                 removeSelected(&s, selected);
@@ -2543,35 +2807,30 @@ static int mainMenu(void)
 {
     const char *items[4] = {"START SESSION", "SETTINGS", "HOW TO PLAY", "EXIT"};
     int sel, key, result, i;
-    char line[100];
 
     sel = 0;
     result = -2;
-    clearScreen();
 
     while (result == -2)
     {
-        frameBegin();
-        rowBlank();
-        rowPrint(I_COLOR_YELLOW, " ____      _     _         _     _____  ____    ___  ");
-        rowPrint(I_COLOR_YELLOW, "| __ )    / \\   | |       / \\   |_   _||  _ \\  / _ \\ ");
-        rowPrint(I_COLOR_YELLOW, "|  _ \\   / _ \\  | |      / _ \\    | |  | |_) || | | |");
-        rowPrint(I_COLOR_YELLOW, "| |_) | / ___ \\ | |___  / ___ \\   | |  |  _ < | |_| |");
-        rowPrint(I_COLOR_YELLOW, "|____/ /_/   \\_\\|_____|/_/   \\_\\  |_|  |_| \\_\\ \\___/ ");
-        rowBlank();
-        rowPrint(I_COLOR_CYAN, "                     A S S I S T");
-        rowPrint(I_COLOR_CYAN, "      - THE POKER SCORING COMPANION  |  ENHANCED EDITION -");
-        rowBorder();
+        uiBegin(UI_THEME_TITLE);
+        uiDoublePanel(9, 1, 62, 8, UI_GOLD);
+        uiBigLogo(11, 2);
+        uiFill(31, 8, 17, 1, UI_GOLD);
+        uiTextIn(31, 8, 17, 0, UI_INK, UI_KEEP, "A S S I S T");
+        uiTextIn(0, 10, UI_W, 0, UI_WHITE, UI_KEEP,
+                 "THE POKER SCORING COMPANION  |  ENHANCED EDITION");
+
+        for (i = 0; i < 5; i++)
+            uiCard(22 + 7 * i, i == 2 ? 11 : i % 4 == 0 ? 13 : 12, rankText(10 + i),
+                   suitText(i % 4 + 1, gSettings.unicode), i % 4 + 1,
+                   i == 2 ? UI_CARD_SELECTED : UI_CARD_NORMAL);
 
         for (i = 0; i < 4; i++)
-        {
-            snprintf(line, sizeof(line), "                     %s  %s", i == sel ? ">" : " ", items[i]);
-            rowPrint(i == sel ? I_COLOR_YELLOW : I_COLOR_GREEN, line);
-        }
+            drawButton(22, 19 + 2 * i, 34, i == sel, items[i]);
 
-        rowBorder();
-        rowPrint(I_COLOR_WHITE, " Up/Down: move    Enter: select    1-4: quick pick    Esc: exit");
-        frameEnd();
+        drawControls("↑↓=Move|Enter=Select|1-4=Quick pick|Q/Esc=Quit", "");
+        uiEnd();
 
         key = readKey();
         if (key == KB_UP)
@@ -2580,7 +2839,7 @@ static int mainMenu(void)
             sel = (sel + 1) % 4;
         else if (key == KB_ENTER)
             result = sel;
-        else if (key == KB_ESC)
+        else if (key == KB_ESC || key == 'Q')
             result = 3;
         else if (key >= '1' && key <= '4')
             result = key - '1';
@@ -2612,7 +2871,7 @@ int main(void)
             running = 0;
     }
 
-    clearScreen();
+    uiShutdown();
     iSetColor(I_COLOR_CYAN);
     printf("\n  Thanks for using Balatro Assist. Good luck on your run!\n\n");
     iSetColor(I_COLOR_WHITE);

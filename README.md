@@ -12,10 +12,29 @@ make          # or: gcc -Wall -std=c99 balatro_assist_v2.c -o balatro_assist
 ./balatro_assist
 ```
 
-Use a terminal of at least 80 columns x 30 rows with a UTF-8 font (Linux, macOS, Windows Terminal).
-If your terminal does not show the card suits properly, switch to letters in Settings.
+Use a terminal of at least 80 columns x 30 rows with a UTF-8 font. If the window is smaller, the program
+asks the terminal to grow, and shows a notice if it cannot. Larger windows center the table.
 `interface.c` is the course-provided console helper and is included as is.
-Linux and macOS were tested. The Windows code path (`_getch` / `_kbhit`) compiles in principle but has not been tested.
+
+## Terminal compatibility
+
+The interface uses only standard C and ANSI escape codes, with no libraries to install.
+
+| System | Notes |
+| --- | --- |
+| macOS | Terminal, iTerm2, Ghostty, WezTerm, VS Code. Colors are chosen automatically. |
+| Linux | Any UTF-8 terminal emulator. The bare text console may lack some symbols. |
+| Windows 10 or later | Use Windows Terminal. The program turns on UTF-8 (code page 65001) and ANSI processing itself, and restores both on exit. The old console window may need a font such as Cascadia Mono. **The Windows code has not been compiled or tested yet.** |
+
+24-bit color is used when the terminal announces it (`COLORTERM=truecolor`) and on Windows; otherwise the
+256-color palette is used. To choose yourself:
+
+```
+BALATRO_COLOR=24bit ./balatro_assist     # or 256, or none
+```
+
+`NO_COLOR=1` also turns colors off. Selections stay readable without color: selected cards are raised and
+the cursor has markers. If the card suits do not display properly, switch to letters in Settings.
 
 ## Controls
 
@@ -23,7 +42,7 @@ Linux and macOS were tested. The Windows code path (`_getch` / `_kbhit`) compile
 | --- | --- |
 | Menus | Up/Down, Enter, number keys, Esc to go back |
 | Card grid (4 x 13) | Arrows to move, Enter/Space to pick, Backspace to undo, C to confirm |
-| Hand screen | Left/Right, Space select, Enter play, D discard, E fix a card, S sort, J Jokers, N draw, M or Esc menu, H help |
+| Hand screen | Left/Right, Space select, 1-8 toggle a card, B select the best play, Enter play, D discard, E fix a card, S sort, J Jokers, N draw, M or Esc menu, H help |
 | Scoring screen | Any key skips the animation |
 
 ## What it does
@@ -31,6 +50,8 @@ Linux and macOS were tested. The Windows code path (`_getch` / `_kbhit`) compile
 - Choose 1 to 5 Jokers (3 by default, changeable in Settings) from 30 (effects listed below), and edit them mid-session.
 - Pick your dealt cards on a grid; the deck tracks what is left, and a hand is refilled after each play.
 - Live preview while you select: hand name, scoring cards, and the full Chips x Mult.
+- Best Play: checks every selection of 1 to 5 cards and shows the highest-scoring one, which Jokers trigger, and the next best hands.
+  It looks only at the score of the current hand, not at discards or future draws.
 - Animated, step-by-step scoring log (adjustable speed or off).
 - Running total, money tracker with blind rewards and interest (capped at $5), pause menu, new blind.
 - Settings: animation speed, suit symbols or letters, and the scoring rule.
@@ -67,14 +88,17 @@ make test
 ```
 
 - `tests/test_engine.c`: 84 checks on scoring (spec examples, "contains" rules, every Joker, edge cases).
-- `tests/ui_test.py`: 46 checks that drive the real program in a pseudo-terminal and read the rendered screen (needs `pip install pyte`).
+- `tests/ui_test.py`: 51 checks that drive the real program in a pseudo-terminal and read the rendered screen (needs `pip install pyte`).
 - The scoring engine was also compared against the original graded version on 500,578 random hands with identical results,
   and the program was run under AddressSanitizer and UBSan with random keystrokes.
 
 ## Code layout
 
-`balatro_assist_v2.c` is a single file: scoring engine, terminal layer, then screens. The engine is pure
-(no input or output) so it can be tested alone.
+- `balatro_assist_v2.c`: scoring engine, Best Play search, keyboard, then screens. The engine is pure
+  (no input or output) so it can be tested alone.
+- `ui.c` / `ui.h`: drawing toolkit (colors, panels, meters, cards, logos). It draws on an off-screen canvas and
+  sends only the cells that changed, so the screen does not flicker. It is `#include`d like `interface.c`, so
+  the program still builds from one `gcc` command.
 
 ## AI assistance
 

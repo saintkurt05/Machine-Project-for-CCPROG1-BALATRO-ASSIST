@@ -22,6 +22,9 @@ class Term:
             os.execv(binary, [binary])
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        end = time.time() + 10                # the first launch can be slow
+        while not self.raw and time.time() < end:
+            self.settle()
         self.settle()
 
     def settle(self, quiet=0.05, limit=3.0):
@@ -110,7 +113,7 @@ def run():
     check(t.has("START SESSION"), "Esc returns to the main menu", t)
 
     t.send(ENTER)                             # Start
-    check(t.has("SELECT JOKER FOR SLOT 1 OF 3") and t.has("Greedy Joker"), "joker selection starts with slot 1 of 3", t)
+    check(t.has("CHOOSE JOKER 1 OF 3") and t.has("Greedy Joker"), "joker selection starts with slot 1 of 3", t)
     t.send(ENTER)                             # Greedy
     t.send(DOWN, ENTER)                       # Lusty
     for _ in range(11): t.send(DOWN)          # slot 3: move to #12 Joker
@@ -141,13 +144,13 @@ def run():
     idx = row.index("K♦") < row.index("Q♣") < row.index("9♦") < row.index("7♠") < row.index("5♥") < row.index("5♦") < row.index("3♥") < row.index("2♣")
     check(idx, "hand is sorted by rank, high to low", t)
     t.send(RIGHT, RIGHT, RIGHT, RIGHT, " ", RIGHT, " ")     # select 5 of hearts and 5 of diamonds
-    check(t.has("Selected 2/5: Pair") and t.has("2 cards score"), "selecting the two 5s previews a Pair with 2 scoring cards", t)
-    check(t.has("Base 10 x 2") and t.has("Final 20 x 12   =   240"), "live preview shows 20 x 12 = 240 (Lusty on 5H, Greedy on 5D, Joker +4)", t)
+    check(t.has("Selected 2/5") and t.has("Pair") and t.has("2 cards score"), "selecting the two 5s previews a Pair with 2 scoring cards", t)
+    check(t.has("Base 10 x 2") and t.has("= 240"), "live preview shows 20 x 12 = 240 (Lusty on 5H, Greedy on 5D, Joker +4)", t)
     t.send(ENTER)
 
     print("4. Scoring screen")
     check(t.has("FINAL SCORE: 20 x 12 = 240") and t.has("RUNNING TOTAL: 240"), "scoring screen shows the result and running total", t)
-    check(t.has("Lusty Joker on 5") and t.has("Greedy Joker on 5") and t.has("Joker: +4 Mult"), "step log lists the Joker triggers", t)
+    check(t.has("Lusty Joker on 5") and t.has("Greedy Joker on 5") and t.has("+4 Mult"), "step log lists the Joker triggers", t)
     t.send(" ")
     check(t.has("DRAW 2 CARDS"), "after scoring, draws 2 cards to refill the hand", t)
     check(t.has("--") , "cards in hand are marked as unavailable", t)
@@ -172,8 +175,9 @@ def run():
     t.send(ENTER)                             # choose Greedy Joker
     check(t.has("Slot 4: Greedy Joker"), "the new Joker appears in slot 4", t)
     t.send(ESC, ESC)                          # edit menu, then pause menu
-    check(t.has("YOUR HAND") and t.has("Jokers :"), "back on the hand screen", t)
-    check(t.has("Greedy Joker | Lusty Joker | Joker") and t.has("Greedy Joker"), "four Jokers are listed across two rows", t)
+    check(t.has("YOUR HAND") and t.has("Jokers (4/5)"), "back on the hand screen", t)
+    tiles = t.screen.display[4]
+    check(tiles.count("Greedy") == 2 and "Lusty" in tiles, "four Jokers are drawn as tiles in one row", t)
 
     print("6. Fix a card, discard, sort")
     t.send("s")
@@ -220,6 +224,29 @@ def run():
     t.send(" ")                              # select first card
     t.send(RIGHT, " ", RIGHT, " ", RIGHT, " ", RIGHT, " ")
     check(t.has("Selected 5/5") and t.has("5 cards score"), "spec mode: all five selected cards score", t)
+
+    print("10. Best Play, number keys and layout")
+    t.send("1", "2", "3", "4", "5")           # clear the selection
+    check(t.has("Selected 0/5"), "number keys toggle cards", t)
+    t.send("b")
+    check(t.has("BEST PLAY") and t.has("Selected 5/5") and not t.has("Select it"), "B selects the best play", t)
+    for size in ((30, 80), (40, 120)):
+        t = Term(rows=size[0], cols=size[1])
+        t.send("1", ENTER, ENTER, ENTER)
+        pick_cards(t, hand)
+        t.send("c", "b")
+        rows = t.screen.display
+        left = (size[1] - 80) // 2
+        top = (size[0] - 30) // 2
+        def edges(x, y, w, h):
+            return (rows[y][x] + rows[y][x + w - 1] + rows[y + h - 1][x] + rows[y + h - 1][x + w - 1] == "╭╮╰╯"
+                    and all(rows[r][x] == rows[r][x + w - 1] == "│" for r in range(y + 1, y + h - 1)))
+        ok = all(edges(left + x, top + y, w, h) for x, y, w, h in ((1, 3, 22, 7), (1, 11, 22, 15), (24, 16, 55, 10)))
+        cards = [edges(left + 24 + 7 * i, top + 9, 6, 5) or edges(left + 24 + 7 * i, top + 10, 6, 5) for i in range(8)]
+        check(ok and all(cards), "panels and all 8 cards line up at %dx%d" % (size[1], size[0]), t)
+    t = Term(rows=24, cols=80)
+    t.send(DOWN)
+    check(t.has("Please enlarge this window"), "a window that is too small shows a notice", t)
 
     print("\n%d passed, %d failed" % (passed, failed))
     return failed
